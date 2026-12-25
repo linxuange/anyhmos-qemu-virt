@@ -123,13 +123,27 @@ elif [ -f "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" ]; then
     cp "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" "$OUTDIR/virt.dtb"
 else
     log "内核树未产出 virt.dtb，改用 $QEMU_BIN 内置 virt DTB (dumpdtb)"
-    "$QEMU_BIN" -machine virt,gic-version=3,dumpdtb="$OUTDIR/virt.dtb" -cpu max \
-        -display none || die "找不到 virt.dtb 且 QEMU dumpdtb 失败"
+    # -cpu max 会触发 virtio-pci 加载 efi-virtio.rom（由 ipxe-qemu 提供）；
+    # 缺 romfile 时降级为不生成 dtb 文件，冒烟启动让 QEMU 按机模型自动生成内置 DTB。
+    if ! "$QEMU_BIN" -machine virt,gic-version=3,dumpdtb="$OUTDIR/virt.dtb" -cpu max \
+            -display none 2>>"$OUTDIR/dumpdtb.err"; then
+        log "dumpdtb -cpu max 失败（$(tail -1 "$OUTDIR/dumpdtb.err")），改用 cortex-a57 重试"
+        rm -f "$OUTDIR/virt.dtb"
+        if ! "$QEMU_BIN" -machine virt,gic-version=3,dumpdtb="$OUTDIR/virt.dtb" -cpu cortex-a57 \
+                -display none 2>>"$OUTDIR/dumpdtb.err"; then
+            log "dumpdtb 仍失败（$(tail -1 "$OUTDIR/dumpdtb.err")），跳过独立 dtb；运行时由 QEMU 自动生成"
+            rm -f "$OUTDIR/virt.dtb"
+        fi
+    fi
 fi
-[ -s "$OUTDIR/virt.dtb" ] || die "virt.dtb 为空"
 cp "$KERNEL_OUT/Module.symvers" "$OUTDIR/Module.symvers"
 # 确认 22 个导出符号中的 API 表确实存在
 grep -q "sheng_hmos_ipc_api_v1" "$OUTDIR/Module.symvers" || die "sheng_hmos_ipc_api_v1 未导出"
-sha256sum "$OUTDIR/Image" "$OUTDIR/virt.dtb" > "$OUTDIR/kernel-sha256.txt"
-log "内核构建完成: $OUTDIR/Image + $OUTDIR/virt.dtb"
+if [ -s "$OUTDIR/virt.dtb" ]; then
+    sha256sum "$OUTDIR/Image" "$OUTDIR/virt.dtb" > "$OUTDIR/kernel-sha256.txt"
+    log "内核构建完成: $OUTDIR/Image + $OUTDIR/virt.dtb"
+else
+    sha256sum "$OUTDIR/Image" > "$OUTDIR/kernel-sha256.txt"
+    log "内核构建完成: $OUTDIR/Image（virt.dtb 由 QEMU 运行时内置生成）"
+fi
 stage=complete
