@@ -11,7 +11,7 @@ CPIO="${CPIO:-cpio}"
 QEMU="${QEMU_BIN:-qemu-system-aarch64}"
 TIMEOUT="${SMOKE_TIMEOUT:-120}"
 
-for f in "$OUTDIR/Image" "$OUTDIR/virt.dtb" "$OUTDIR/sheng_hmos_ipc.ko"; do
+for f in "$OUTDIR/Image" "$OUTDIR/sheng_hmos_ipc.ko"; do
     [ -s "$f" ] || die "缺少 $f（先跑 make kernel && make ipc）"
 done
 command -v "$CC" >/dev/null || die "找不到 $CC（apt install gcc-aarch64-linux-gnu）"
@@ -26,11 +26,17 @@ cp "$OUTDIR/sheng_hmos_ipc.ko" "$stage/hmos-ipc.ko"
 (cd "$stage" && find . | "$CPIO" -o -H newc -R 0:0 | gzip -9 > "$OUTDIR/smoke-initrd.img")
 
 serial="$OUTDIR/smoke-serial.log"
+dtb_args=()
+if [ -s "$OUTDIR/virt.dtb" ]; then
+    dtb_args=(-dtb "$OUTDIR/virt.dtb")
+else
+    log "无独立 virt.dtb，QEMU 按机模型自动生成内置 DTB"
+fi
 cmd=(
     "$QEMU" -machine virt,accel=tcg,gic-version=3
     -cpu max -m 1G -smp 2
     -kernel "$OUTDIR/Image"
-    -dtb "$OUTDIR/virt.dtb"
+    "${dtb_args[@]}"
     -initrd "$OUTDIR/smoke-initrd.img"
     -append "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init kvm-arm.mode=normal"
     -display none -serial stdio -no-reboot
