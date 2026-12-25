@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake gcc g++ bison flex bc patch llvm libssl-dev libelf-dev libdw-dev \
             libncurses-dev pkg-config kmod cpio gzip xz-utils \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-system-arm
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-system-arm ipxe-qemu
 
       - name: 云端一键构建 + 冒烟
         working-directory: anyhmos-qemu-virt
