@@ -85,16 +85,26 @@ mkdir -p "$KERNEL_OUT"
 cp "$QEMU_ROOT/config/virt.config" "$KERNEL_OUT/.config"
 opts=(ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$release" PAHOLE="$pahole")
 make -C "$KERNEL_SRC" O="$KERNEL_OUT" "${opts[@]}" olddefconfig
-# 严格校验 olddefconfig 后配置未漂移（对齐官方 build_ipc_gki.sh）
+# 严格校验 olddefconfig 后显式配置未漂移（对齐官方 build_ipc_gki.sh）
+# 说明：olddefconfig 会按 Kconfig 依赖自动 select 补齐新 =y 项（如 VIRTIO_NET ->
+# NET_FAILOVER / FAILOVER、VIRTIO_PCI -> VIRTIO_PCI_LEGACY / VIRTIO_PCI_LIB、
+# BLK_DEV_NVME -> NVME_CORE），这类"新增"属正常，放行并打印供审查；
+# 但任何显式要求的项被改值/关掉，或关键关闭项被重新打开，都判为漂移失败。
 python3 - "$QEMU_ROOT/config/virt.config" "$KERNEL_OUT/.config" <<'PY'
 import pathlib, sys
 def values(p):
     return dict(l.split("=", 1) for l in pathlib.Path(p).read_text().splitlines()
                 if l.startswith("CONFIG_") and "=" in l)
 exp, act = map(values, sys.argv[1:])
-diff = {k: (exp.get(k), act.get(k)) for k in exp.keys() | act.keys() if exp.get(k) != act.get(k)}
-if diff:
-    raise SystemExit("Kernel config drifted after olddefconfig: " + repr(diff))
+changed = {k: (exp[k], act.get(k)) for k in exp if exp.get(k) != act.get(k)}
+if changed:
+    raise SystemExit("Kernel config drifted after olddefconfig: " + repr(changed))
+for k in ("CONFIG_TRIM_UNUSED_KSYMS", "CONFIG_UNUSED_KSYMS_WHITELIST"):
+    if k in act:
+        raise SystemExit("关键关闭项被 olddefconfig 重新打开: " + k)
+added = {k: v for k, v in act.items() if k not in exp}
+if added:
+    print("olddefconfig auto-selected (OK):", added)
 PY
 mkdir -p "$KERNEL_OUT/include/generated" "$KERNEL_OUT/arch/arm64/include/generated"
 cp -a "$WORKDIR/official-headers/kernel-headers/include/generated/." "$KERNEL_OUT/include/generated/"
