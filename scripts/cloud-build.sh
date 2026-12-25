@@ -10,15 +10,20 @@ cd "$ROOT"
 log() { printf '[cloud-build] %s\n' "$*"; }
 
 echo "=== 云端工具核对 ==="
-for t in git python3 curl make cmake gcc cpio gzip modinfo llvm-readelf llvm-nm \
+missing=()
+for t in git python3 curl make cmake gcc patch cpio gzip modinfo llvm-readelf llvm-nm \
          aarch64-linux-gnu-gcc qemu-system-aarch64; do
     if command -v "$t" >/dev/null 2>&1; then
         log "  [OK] $t"
     else
         log "  [MISS] $t"
-        exit 1
+        missing+=("$t")
     fi
 done
+if [ "${#missing[@]}" -gt 0 ]; then
+    log "缺少工具: ${missing[*]}（Ubuntu 上 apt install llvm patch kmod qemu-system-arm gcc-aarch64-linux-gnu）"
+    exit 1
+fi
 [ -d "$ROOT/../anyhmos_xiaomi_sheng/compat/ipc" ] || \
     { log "缺少上游 compat/ipc，请 checkout anyhmos_xiaomi_sheng 到 $ROOT/../anyhmos_xiaomi_sheng"; exit 1; }
 
