@@ -114,9 +114,19 @@ cp -a "$WORKDIR/official-headers/kernel-headers/arch/arm64/include/generated/." 
 stage=build
 make -C "$KERNEL_SRC" O="$KERNEL_OUT" "${opts[@]}" -j"$(nproc)" Image dtbs modules
 cp "$KERNEL_OUT/arch/arm64/boot/Image" "$OUTDIR/Image"
-cp "$KERNEL_OUT/arch/arm64/boot/dts/arm/virt.dtb" "$OUTDIR/virt.dtb" || \
-    cp "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" "$OUTDIR/virt.dtb" || \
-    die "找不到 virt.dtb"
+# GKI (android13-5.15) 内核树裁剪掉了板级 dts，make dtbs 可能不产出 virt.dtb。
+# 回退到用同一 QEMU 的 -machine dumpdtb 导出内置 virt DTB，保证与运行时机模型
+# （gic-version=3 / cpu max）100% 匹配，且无需内核源码携带 virt.dts。
+if [ -f "$KERNEL_OUT/arch/arm64/boot/dts/arm/virt.dtb" ]; then
+    cp "$KERNEL_OUT/arch/arm64/boot/dts/arm/virt.dtb" "$OUTDIR/virt.dtb"
+elif [ -f "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" ]; then
+    cp "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" "$OUTDIR/virt.dtb"
+else
+    log "内核树未产出 virt.dtb，改用 $QEMU_BIN 内置 virt DTB (dumpdtb)"
+    "$QEMU_BIN" -machine virt,gic-version=3,dumpdtb="$OUTDIR/virt.dtb" -cpu max \
+        -display none || die "找不到 virt.dtb 且 QEMU dumpdtb 失败"
+fi
+[ -s "$OUTDIR/virt.dtb" ] || die "virt.dtb 为空"
 cp "$KERNEL_OUT/Module.symvers" "$OUTDIR/Module.symvers"
 # 确认 22 个导出符号中的 API 表确实存在
 grep -q "sheng_hmos_ipc_api_v1" "$OUTDIR/Module.symvers" || die "sheng_hmos_ipc_api_v1 未导出"
