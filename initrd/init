@@ -1,0 +1,71 @@
+#!/busybox sh
+# QEMU virt 版 PID1：挂载 virtio 设备 -> 加载 sheng_hmos_ipc.ko -> 组装 /compat -> 切入鸿蒙用户态
+# 路径约定对齐 anyhmos_xiaomi_sheng（/hmos-root、/compat、/busybox、/hmos-ipc.ko）。
+set -e
+B=/busybox
+R=/hmos-root
+C=/compat
+export PATH=/usr/bin:/bin:/sbin:$B
+
+say() { echo "[virt-init] $*"; }
+fail() { echo "[virt-init] FATAL: $*"; exec "$B" sh; }
+
+mount_base() {
+    "$B" mount -t proc proc /proc
+    "$B" mount -t sysfs sysfs /sys
+    "$B" mount -t devtmpfs devtmpfs /dev || "$B" mount -t tmpfs devtmpfs /dev
+    "$B" mount -t tmpfs tmpfs /tmp
+    "$B" mkdir -p /dev/pts /dev/shm "$R" "$C"
+    "$B" mount -t devpts devpts /dev/pts
+    "$B" mount -t tmpfs tmpfs /dev/shm
+    # mdev coldplug：生成 /dev/vda、/dev/dri/card0、/dev/dma_heap/system 等
+    echo /sbin/mdev > /proc/sys/kernel/hotplug
+    "$B" mdev -s
+    [ -c /dev/dri/card0 ] || say "warn: /dev/dri/card0 未出现（virtio-gpu 未初始化？）"
+    [ -c /dev/dma_heap/system ] || say "warn: /dev/dma_heap/system 未出现"
+}
+
+load_ipc() {
+    [ -f /hmos-ipc.ko ] || fail "/hmos-ipc.ko 缺失（应打包进 initrd）"
+    "$B" insmod /hmos-ipc.ko || fail "加载 sheng_hmos_ipc.ko 失败；检查内核是否带 sheng_hmos_exports.o"
+    "$B" grep -q sheng_hmos_ipc /proc/modules && say "sheng_hmos_ipc.ko 已加载"
+}
+
+mount_donor() {
+    # QEMU 里 super 与 userdata 以独立 virtio-blk 暴露，无需真机动态分区：
+    #   /dev/vda = donor super（system/vendor/sys_prod 的 ext4/erofs 镜像）
+    #   /dev/vdb = userdata（ext4）
+    [ -b /dev/vda ] || fail "/dev/vda 缺失（QEMU 未挂 super 镜像）"
+    "$B" mkdir -p "$R"
+    "$B" mount -o ro /dev/vda "$R" || fail "挂载 donor super 失败"
+    if [ -b /dev/vdb ]; then
+        "$B" mkdir -p "$R/data"
+        "$B" mount -o noatime /dev/vdb "$R/data" || say "warn: userdata 挂载失败，继续只读启动"
+    else
+        say "warn: /dev/vdb 缺失，无 /data"
+    fi
+    # 挂载点补齐（鸿蒙 init 期望这些目录存在）
+    for d in /system /vendor /sys_prod /data /compat /dev /proc /sys; do
+        "$B" mkdir -p "$R$d"
+    done
+}
+
+stage_compat() {
+    # 兼容层资产随 initrd 释放到内存盘上的 /compat，再由 chroot 绑定到 $R/compat
+    "$B" cp -a /sheng-compat-v118/. "$C/" 2>/dev/null || :
+    "$B" mkdir -p "$R/compat"
+    "$B" mount --bind "$C" "$R/compat"
+    # 用 virtio-gpu 版 composer 覆盖真机 DSI 版
+    if [ -f "$C/libcompat_composer_vdi_virt.z.so" ]; then
+        "$B" cp -f "$C/libcompat_composer_vdi_virt.z.so" "$C/libcompat_composer_vdi.z.so"
+        say "已切换到 virtio-gpu composer"
+    fi
+}
+
+say "booting HarmonyOS NEXT userland on QEMU virt"
+mount_base
+load_ipc
+mount_donor
+stage_compat
+say "handing off to Harmony init"
+exec "$B" chroot "$R" /system/bin/init second_stage

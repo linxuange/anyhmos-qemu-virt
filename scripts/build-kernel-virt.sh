@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# 阶段 A：构建 QEMU virt 版 GKI 5.15.178 内核（含 sheng_hmos_ipc_api_v1 导出表）
+# 对齐 anyhmos_xiaomi_sheng/tools/build_ipc_gki.sh 的固定 commit 与 CFI/BTF 工具链。
+set -euo pipefail
+source "$(dirname "$0")/../config/build.env"
+
+stage=init
+finish() {
+    local rc=$?
+    printf '{"stage":"%s","exit_code":%d}\n' "$stage" "$rc" > "$OUTDIR/kernel-build-result.json"
+    exit "$rc"
+}
+trap finish EXIT
+mkdir -p "$WORKDIR" "$OUTDIR"
+cd "$WORKDIR"
+
+stage=fetch-kernel
+if [ ! -d "$KERNEL_SRC/.git" ]; then
+    git init -q "$KERNEL_SRC"
+    git -C "$KERNEL_SRC" remote add origin https://android.googlesource.com/kernel/common
+fi
+git -C "$KERNEL_SRC" fetch --depth=1 origin "$KERNEL_COMMIT"
+git -C "$KERNEL_SRC" checkout -q --detach FETCH_HEAD
+[ "$(git -C "$KERNEL_SRC" rev-parse HEAD)" = "$KERNEL_COMMIT" ] || die "内核 commit 不匹配"
+
+stage=toolchain
+if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+    mkdir -p "$WORKDIR/clang-prebuilt"
+    git init -q "$WORKDIR/clang-prebuilt"
+    git -C "$WORKDIR/clang-prebuilt" remote add origin \
+        https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+    git -C "$WORKDIR/clang-prebuilt" sparse-checkout init --cone
+    git -C "$WORKDIR/clang-prebuilt" sparse-checkout set clang-r450784e
+    git -C "$WORKDIR/clang-prebuilt" fetch --filter=blob:none --depth=1 origin "$CLANG_COMMIT"
+    git -C "$WORKDIR/clang-prebuilt" checkout -q --detach FETCH_HEAD
+fi
+export PATH="$CLANG_DIR/bin:$PATH"
+clang --version | head -1
+
+# 官方 CI 的 headers / vmlinux.symvers 用于保证 BTF 与 KMI 一致（可选但强烈建议）
+stage=official-inputs
+CI=https://ci.android.com/builds/submitted/13729987/kernel_aarch64/latest/raw
+mkdir -p "$WORKDIR/official-headers"
+if [ ! -s "$WORKDIR/official-headers/vmlinux.symvers" ]; then
+    curl --fail --location --retry 3 "$CI/vmlinux.symvers" -o "$WORKDIR/official-headers/vmlinux.symvers"
+fi
+if [ ! -s "$WORKDIR/official-headers/kernel-headers.tar.gz" ]; then
+    curl --fail --location --retry 3 "$CI/kernel-headers.tar.gz" -o "$WORKDIR/official-headers/kernel-headers.tar.gz"
+fi
+printf '%s  %s\n' \
+    bd974d513f43962cef02f7e8fe731df9c72c6911c3b9739324dbcf9583614c54 \
+    "$WORKDIR/official-headers/vmlinux.symvers" \
+    090310ee2208e53767ff7164d8e22288029937aa42eb0a52372548abb1129e15 \
+    "$WORKDIR/official-headers/kernel-headers.tar.gz" | sha256sum -c -
+tar -xzf "$WORKDIR/official-headers/kernel-headers.tar.gz" -C "$WORKDIR/official-headers"
+release=$(sed -n 's/^#define UTS_RELEASE "\([^"]*\)"$/\1/p' \
+    "$WORKDIR/official-headers/kernel-headers/include/generated/utsrelease.h")
+[ "$release" = "$KERNEL_RELEASE" ] || die "UTS_RELEASE 不匹配: $release"
+
+stage=pahole
+if [ ! -x "$WORKDIR/pahole-build/pahole" ]; then
+    git init -q "$WORKDIR/pahole"
+    git -C "$WORKDIR/pahole" remote add origin https://git.kernel.org/pub/scm/devel/pahole/pahole.git
+    git -C "$WORKDIR/pahole" fetch --depth=1 origin "$PAHOLE_COMMIT"
+    git -C "$WORKDIR/pahole" checkout -q --detach FETCH_HEAD
+    git -C "$WORKDIR/pahole" submodule update --init --depth=1 lib/bpf
+    [ "$(git -C "$WORKDIR/pahole/lib/bpf" rev-parse HEAD)" = "$LIBBPF_COMMIT" ]
+    cmake -S "$WORKDIR/pahole" -B "$WORKDIR/pahole-build" -DLIBBPF_EMBEDDED=ON \
+        -DBUILD_SHARED_LIBS=OFF -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$WORKDIR/pahole-build" --target pahole -j"$(nproc)"
+fi
+pahole="$WORKDIR/pahole-build/pahole"
+[ "$("$pahole" --version)" = "v1.23" ] || die "pahole 版本不是 v1.23"
+
+stage=apply-exports
+cp "$QEMU_ROOT/kernel/sheng_hmos_exports.c" "$KERNEL_SRC/drivers/android/"
+cp "$QEMU_ROOT/kernel/sheng_hmos_api_v1.h" "$KERNEL_SRC/drivers/android/"
+if ! grep -q "sheng_hmos_exports.o" "$KERNEL_SRC/drivers/android/Makefile"; then
+    patch -d "$KERNEL_SRC" -p1 < "$QEMU_ROOT/kernel/hmos-work--gki-sheng-exports.patch"
+fi
+grep -q "sheng_hmos_exports.o" "$KERNEL_SRC/drivers/android/Makefile" || die "导出补丁未生效"
+
+stage=config
+mkdir -p "$KERNEL_OUT"
+cp "$QEMU_ROOT/config/virt.config" "$KERNEL_OUT/.config"
+opts=(ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$release" PAHOLE="$pahole")
+make -C "$KERNEL_SRC" O="$KERNEL_OUT" "${opts[@]}" olddefconfig
+# 严格校验 olddefconfig 后配置未漂移（对齐官方 build_ipc_gki.sh）
+python3 - "$QEMU_ROOT/config/virt.config" "$KERNEL_OUT/.config" <<'PY'
+import pathlib, sys
+def values(p):
+    return dict(l.split("=", 1) for l in pathlib.Path(p).read_text().splitlines()
+                if l.startswith("CONFIG_") and "=" in l)
+exp, act = map(values, sys.argv[1:])
+diff = {k: (exp.get(k), act.get(k)) for k in exp.keys() | act.keys() if exp.get(k) != act.get(k)}
+if diff:
+    raise SystemExit("Kernel config drifted after olddefconfig: " + repr(diff))
+PY
+mkdir -p "$KERNEL_OUT/include/generated" "$KERNEL_OUT/arch/arm64/include/generated"
+cp -a "$WORKDIR/official-headers/kernel-headers/include/generated/." "$KERNEL_OUT/include/generated/"
+cp -a "$WORKDIR/official-headers/kernel-headers/arch/arm64/include/generated/." \
+    "$KERNEL_OUT/arch/arm64/include/generated/"
+
+stage=build
+make -C "$KERNEL_SRC" O="$KERNEL_OUT" "${opts[@]}" -j"$(nproc)" Image dtbs modules
+cp "$KERNEL_OUT/arch/arm64/boot/Image" "$OUTDIR/Image"
+cp "$KERNEL_OUT/arch/arm64/boot/dts/arm/virt.dtb" "$OUTDIR/virt.dtb" || \
+    cp "$KERNEL_OUT/arch/arm64/boot/dts/qemu/qemu-virt.dtb" "$OUTDIR/virt.dtb" || \
+    die "找不到 virt.dtb"
+cp "$KERNEL_OUT/Module.symvers" "$OUTDIR/Module.symvers"
+# 确认 22 个导出符号中的 API 表确实存在
+grep -q "sheng_hmos_ipc_api_v1" "$OUTDIR/Module.symvers" || die "sheng_hmos_ipc_api_v1 未导出"
+sha256sum "$OUTDIR/Image" "$OUTDIR/virt.dtb" > "$OUTDIR/kernel-sha256.txt"
+log "内核构建完成: $OUTDIR/Image + $OUTDIR/virt.dtb"
+stage=complete

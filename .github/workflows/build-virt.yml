@@ -1,0 +1,55 @@
+name: build-virt (cloud)
+
+# 免费云端 Ubuntu runner：编译 ARM64 GKI 内核 + IPC 模块 + QEMU TCG 冒烟启动
+# 触发：手动 workflow_dispatch，或推送到本仓库
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout 脚手架
+        uses: actions/checkout@v4
+        with:
+          path: anyhmos-qemu-virt
+
+      - name: Checkout 上游 compat/ipc
+        uses: actions/checkout@v4
+        with:
+          repository: AnyHarmonyOSNext/anyhmos_xiaomi_sheng
+          path: anyhmos_xiaomi_sheng
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc g++ bison flex bc libssl-dev libelf-dev libdw-dev \
+            libncurses-dev pkg-config kmod cpio gzip xz-utils \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-system-arm
+
+      - name: 云端一键构建 + 冒烟
+        working-directory: anyhmos-qemu-virt
+        run: bash scripts/cloud-build.sh
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virt-build-out
+          path: |
+            anyhmos-qemu-virt/out/Image
+            anyhmos-qemu-virt/out/virt.dtb
+            anyhmos-qemu-virt/out/Module.symvers
+            anyhmos-qemu-virt/out/sheng_hmos_ipc.ko
+            anyhmos-qemu-virt/out/smoke-serial.log
+            anyhmos-qemu-virt/out/smoke-initrd.img
+            anyhmos-qemu-virt/out/*-sha256.txt
+            anyhmos-qemu-virt/out/*-result.json
+            anyhmos-qemu-virt/out/*-elf.txt
+            anyhmos-qemu-virt/out/*-symbols.txt
+            anyhmos-qemu-virt/out/*-modversions.txt
+          if-no-files-found: ignore
